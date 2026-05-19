@@ -1,4 +1,4 @@
-# SpongeBot
+# 🧽 SpongeBot
 
 > **Your server's sponge against AI bots, scrapers and script-kiddies.**
 > A collection of clever hardening tactics and tricks for Apache & Nginx.
@@ -23,6 +23,14 @@
 13. [Canary Tokens & Alert Tripwires](#13-canary-tokens--alert-tripwires)
 14. [XML-RPC & Common CMS Attack Surface Faking](#14-xml-rpc--common-cms-attack-surface-faking)
 15. [Fake .env / Config File Traps](#15-fake-env--config-file-traps)
+16. [DNS Honeypot / Subdomain-Fuzzing Trap](#16-dns-honeypot--subdomain-fuzzing-trap)
+17. [Fake HTTP Basic Auth Trap](#17-fake-http-basic-auth-trap)
+18. [Sitemap Honeypot](#18-sitemap-honeypot)
+19. [Fake security.txt](#19-fake-securitytxt)
+20. [Fake Database Dumps](#20-fake-database-dumps)
+21. [SMTP Tarpit](#21-smtp-tarpit)
+22. [Fail2Ban Recidive (Repeat Offenders)](#22-fail2ban-recidive-repeat-offenders)
+23. [⚠️ Safety & Legal Notes](#23-️-safety--legal-notes)
 
 ---
 
@@ -144,6 +152,32 @@ location ~* ^/(wp-|typo3|phpmyadmin|admin) {
 <IfModule mod_reqtimeout.c>
     RequestReadTimeout header=20-40,MinRate=500 body=20,MinRate=500
 </IfModule>
+```
+
+### Nginx: Local Slow-Endpoint (kein externes httpbin!)
+
+> ⚠️ Redirects auf externe Dienste wie `httpbin.org/delay/30` **nicht verwenden** — dein Server wird sonst zum Reflektor für DoS-Angriffe auf Dritte. Immer lokale Slow-Endpoints bauen.
+
+```nginx
+location /trap {
+    limit_rate 1k;   # 1 KB/s — Verbindung bleibt offen, liefert Müll im Schneckentempo
+    alias /var/www/trap/bigfile.bin;
+    add_header Content-Type application/octet-stream;
+}
+```
+
+Lokales Backend als Delay-Ersatz (Python):
+
+```python
+from flask import Flask
+import time
+
+app = Flask(__name__)
+
+@app.route('/delay/<int:seconds>')
+def delay(seconds):
+    time.sleep(min(seconds, 30))  # max 30s
+    return "OK", 200
 ```
 
 ### Nginx: Fake Large File Trap
@@ -467,6 +501,20 @@ server {
 </IfModule>
 ```
 
+
+
+#### Optional
+for Fail2ban but much false positive than! 
+
+```
+[nginx-flood]
+failregex = ^<HOST> .* "GET .* HTTP/.*" 200
+maxretry = 50
+findtime = 2
+bantime = 3600
+```
+
+
 ---
 
 ## 11. Bad Bot Fingerprinting via JavaScript
@@ -735,6 +783,328 @@ findtime = 3600
 
 ---
 
+## 16. DNS Honeypot / Subdomain-Fuzzing Trap
+
+Bots probieren Subdomains wie `admin.`, `dev.`, `api.`, `backup.`, `staging.` systematisch durch. Ein Wildcard-DNS-Eintrag (`*`) auf deinen Server leitet alles Unbekannte in die Falle.
+
+### DNS: Wildcard A-Record
+
+```
+# In deiner DNS-Zone
+*    IN    A    YOUR_SERVER_IP
+```
+
+### Nginx: Default Server fängt alle unbekannten Subdomains
+
+```nginx
+# Dieser Block greift für ALLES was nicht explizit definiert ist
+server {
+    listen 80 default_server;
+    listen 443 ssl default_server;
+    server_name _;
+
+    ssl_certificate     /etc/nginx/ssl/wildcard.crt;
+    ssl_certificate_key /etc/nginx/ssl/wildcard.key;
+
+    access_log /var/log/nginx/subdomain_honeypot.log combined;
+
+    # Direkt in den Tarpit
+    location / {
+        limit_rate 1k;
+        alias /var/www/trap/bigfile.bin;
+        add_header Content-Type text/html;
+    }
+}
+```
+
+> Wildcard-Zertifikat via Let's Encrypt mit DNS-Challenge (`certbot certonly --dns-cloudflare`). Hält TLS-Scanner länger beschäftigt.
+
+---
+
+## 17. Fake HTTP Basic Auth Trap
+
+Bots die nach passwortgeschützten Bereichen suchen, bekommen eine echte Basic-Auth-Abfrage — die aber niemals Erfolg hat. Alle versuchten Credentials werden geloggt.
+
+### Nginx: Fake Basic Auth
+
+```nginx
+location ~* ^/(protected|admin|backend|management|secure)/ {
+    access_log /var/log/nginx/basicauth_honeypot.log combined;
+
+    # auth_basic_user_file auf /dev/null → immer 401
+    auth_basic "Restricted Area";
+    auth_basic_user_file /dev/null;
+
+    # Kommt trotzdem nie durch, aber der Header-Inhalt landet im Log
+    return 401;
+}
+```
+
+### Credentials aus dem Log extrahieren
+
+Der `Authorization`-Header kommt Base64-kodiert. Mit diesem Skript lesbar machen:
+
+```bash
+# Aus dem Nginx-Access-Log den Authorization-Header extrahieren und dekodieren
+# Zuerst: log_format um $http_authorization erweitern
+grep "basicauth_honeypot" /var/log/nginx/basicauth_honeypot.log | \
+    grep -oP 'Basic \K[A-Za-z0-9+/=]+' | \
+    while read b64; do echo "$b64" | base64 -d; echo; done
+```
+
+### Nginx log_format mit Auth-Header
+
+```nginx
+log_format honeypot '$remote_addr - $remote_user [$time_local] '
+                    '"$request" $status '
+                    '"$http_authorization" "$http_user_agent"';
+
+access_log /var/log/nginx/basicauth_honeypot.log honeypot;
+```
+
+---
+
+## 18. Sitemap Honeypot
+
+Bots lesen den `Sitemap:`-Eintrag in `robots.txt` zuverlässig aus. Eine Sitemap die endlos neue URLs generiert hält Scraper in einer Parsing-Schleife.
+
+### robots.txt
+
+```
+User-agent: *
+Disallow: /private/
+
+Sitemap: https://example.com/sitemap-index.xml
+```
+
+### Nginx: Endlose Sitemap-Schleife
+
+```nginx
+location = /sitemap-index.xml {
+    access_log /var/log/nginx/sitemap_honeypot.log;
+    add_header Content-Type application/xml;
+    # Verweist auf sich selbst + immer neue Unter-Sitemaps
+    return 200 '<?xml version="1.0" encoding="UTF-8"?>
+<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <sitemap><loc>https://example.com/sitemap-1.xml</loc></sitemap>
+  <sitemap><loc>https://example.com/sitemap-2.xml</loc></sitemap>
+  <sitemap><loc>https://example.com/sitemap-index.xml</loc></sitemap>
+</sitemapindex>';
+}
+
+location ~* ^/sitemap-[0-9]+\.xml$ {
+    access_log /var/log/nginx/sitemap_honeypot.log;
+    add_header Content-Type application/xml;
+    # Generiert zufällige URLs die alle auf Honeypot-Pfade zeigen
+    return 200 '<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>https://example.com/wp-admin/</loc></url>
+  <url><loc>https://example.com/.env</loc></url>
+  <url><loc>https://example.com/backup.sql</loc></url>
+  <url><loc>https://example.com/config.php</loc></url>
+</urlset>';
+}
+```
+
+> Für wirklich endlose dynamische Sitemaps: kleines Backend das pro Request neue zufällige URLs generiert (kombiniert mit [Fake API Endpoints](#7-fake-api-endpoints)).
+
+---
+
+## 19. Fake security.txt
+
+`/.well-known/security.txt` wird von Bug-Bounty-Scannern und Bots zunehmend abgerufen. Eine Honeypot-Mailadresse dort loggt wer schreibt.
+
+### Nginx: Fake security.txt ausliefern
+
+```nginx
+location = /.well-known/security.txt {
+    access_log /var/log/nginx/securitytxt_honeypot.log;
+    add_header Content-Type text/plain;
+    return 200 "Contact: mailto:security@example.com
+Expires: 2030-01-01T00:00:00.000Z
+Preferred-Languages: en, de
+Policy: https://example.com/security-policy
+Hiring: https://example.com/jobs
+";
+}
+```
+
+`security@example.com` → Mailbox die eingehende Nachrichten loggt/weiterleitet. Jede Mail ist ein Fingerprint: Inhalt, Timing, Header verraten ob es ein Mensch oder Bot ist.
+
+---
+
+## 20. Fake Database Dumps
+
+Einer der häufigsten Scanner-Targets: `.sql`, `.bak`, `.dump`. Statt 404 bekommt der Bot eine Datei die sein Scraping-Setup zum Absturz bringt oder seine eigene DB verseucht wenn er sie blind einspielt.
+
+### Nginx: Fake SQL-Dump servieren
+
+```nginx
+location ~* \.(sql|bak|dump|db|sqlite)$ {
+    access_log /var/log/nginx/sqldump_honeypot.log;
+    add_header Content-Type application/octet-stream;
+    add_header Content-Disposition "attachment; filename=database_backup.sql";
+    alias /var/www/trap/fake_dump.sql;
+}
+```
+
+### /var/www/trap/fake_dump.sql
+
+```sql
+-- MySQL dump 10.13  Distrib 8.0.32
+-- Host: localhost    Database: production
+-- Generated: 2024-01-15 03:14:07
+
+SET NAMES utf8mb4;
+SET FOREIGN_KEY_CHECKS=0;
+
+DROP TABLE IF EXISTS `users`;
+CREATE TABLE `users` (
+  `id` int NOT NULL AUTO_INCREMENT,
+  `username` varchar(255) NOT NULL,
+  `password` varchar(255) NOT NULL,
+  `email` varchar(255) NOT NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB;
+
+-- 100k fake INSERT statements folgen...
+INSERT INTO `users` VALUES (1,'admin','$2y$10$fakehashedpassword','admin@example.com');
+INSERT INTO `users` VALUES (2,'root','$2y$10$anotherfakehash','root@example.com');
+-- [Script generiert den Rest dynamisch, siehe unten]
+```
+
+### Fake-Dump-Generator (einmalig ausführen)
+
+```bash
+python3 -c "
+print('-- SpongeBot Fake Dump v1.0')
+print('SET NAMES utf8mb4;')
+print('INSERT INTO users VALUES')
+rows = []
+import random, string
+for i in range(100000):
+    user = ''.join(random.choices(string.ascii_lowercase, k=8))
+    rows.append(f\"({i},'{user}','\$2y\$10\${''.join(random.choices(string.ascii_letters, k=40))}','{user}@example.com')\")
+print(',\n'.join(rows) + ';')
+" > /var/www/trap/fake_dump.sql
+```
+
+> 100.000 INSERTs = mehrere MB die ein Bot brav parst und vielleicht sogar in seine eigene DB lädt. Kredentials natürlich alle fake.
+
+---
+
+## 21. SMTP Tarpit
+
+Bots scannen nicht nur HTTP — Port 25, 587, 465 werden ebenfalls abgeklappert. Ein SMTP-Tarpit hält Spam-Bots und Mail-Harvester in einer endlosen Begrüßungsschleife.
+
+### Python: SMTP Tarpit (endloser Greeting-Banner)
+
+```python
+import asyncio
+import logging
+
+logging.basicConfig(filename='/var/log/smtp_honeypot.log', level=logging.INFO)
+
+async def smtp_tarpit(reader, writer):
+    peer = writer.get_extra_info('peername')
+    logging.info(f"SMTP connect from {peer}")
+
+    # Endlos langsamen Greeting schicken — Bot bleibt hängen
+    try:
+        writer.write(b"220 mail.example.com ESMTP Postfix (Ubuntu)\r\n")
+        await writer.drain()
+
+        while True:
+            # Jede Antwort mit 10s Delay
+            await asyncio.sleep(10)
+            data = await asyncio.wait_for(reader.read(1024), timeout=15)
+            if not data:
+                break
+            logging.info(f"SMTP data from {peer}: {data!r}")
+            # Immer mit "please wait" antworten
+            writer.write(b"421 Service temporarily unavailable, try again later\r\n")
+            await writer.drain()
+    except Exception:
+        pass
+    finally:
+        writer.close()
+
+async def main():
+    server = await asyncio.start_server(smtp_tarpit, '0.0.0.0', 2525)
+    async with server:
+        await server.serve_forever()
+
+asyncio.run(main())
+```
+
+```nginx
+# Nginx Stream-Modul: Port 25 → lokalen Tarpit weiterleiten
+stream {
+    server {
+        listen 25;
+        proxy_pass 127.0.0.1:2525;
+        proxy_timeout 300s;
+    }
+}
+```
+
+---
+
+## 22. Fail2Ban Recidive (Repeat Offenders)
+
+IPs die mehrfach in verschiedenen Honeypots auftauchen, landen für 30 Tage auf der Sperrliste.
+
+### /etc/fail2ban/jail.d/recidive-extended.conf
+
+```ini
+[recidive]
+enabled   = true
+logpath   = /var/log/fail2ban.log
+filter    = recidive
+banaction = iptables-allports
+bantime   = 2592000   ; 30 Tage
+findtime  = 86400     ; innerhalb von 24h
+maxretry  = 3         ; 3x in irgendeiner Jail → 30 Tage ban
+```
+
+### Alle Honeypot-Logs in eine gemeinsame Jail füttern
+
+```ini
+[nginx-honeypot-combined]
+enabled  = true
+port     = http,https
+filter   = nginx-honeypot
+logpath  = /var/log/nginx/honeypot_env.log
+           /var/log/nginx/honeypot_config.log
+           /var/log/nginx/honeypot_wpconfig.log
+           /var/log/nginx/honeypot_git.log
+           /var/log/nginx/basicauth_honeypot.log
+           /var/log/nginx/subdomain_honeypot.log
+           /var/log/nginx/sqldump_honeypot.log
+maxretry = 1
+bantime  = 86400
+findtime = 3600
+```
+
+---
+
+## 23. ⚠️ Safety & Legal Notes
+
+**Nur auf eigenen Servern / mit expliziter Genehmigung des Betreibers verwenden.**
+
+| Technik | Risiko | Empfehlung |
+|---|---|---|
+| Zip Bombs | Kann unschuldige Crawler treffen (z.B. Antivirus-Scanner) | Nur hinter UA-Filter einsetzen |
+| Redirects auf externe Dienste | Dein Server wird zum DoS-Reflektor | Immer lokale Endpunkte verwenden |
+| Fake Login Pages | In manchen Ländern als Phishing interpretierbar | Nur auf eigener Domain, klarer Kontext |
+| Credential Logging | Datenschutzrechtlich heikel (DSGVO) | IPs anonymisieren, kurze Retention |
+| SQL Dump mit DROP-Statements | Nur Text — aber trotzdem Vorsicht bei Formulierung | Als reine Fake-Daten kennzeichnen |
+| SMTP Tarpit | Port 25 offen = Spam-Relay-Risiko | Hinter Firewall, nur für bekannte Angreifer |
+
+> Dieser Code ist ein Lern- und Forschungsprojekt. Der Einsatz auf fremden Servern oder gegen Systeme ohne Erlaubnis ist illegal. Alle Techniken dienen der Verteidigung eigener Infrastruktur.
+
+---
+
 ## Contributing
 
 Got a new trick? PRs welcome. Please follow the structure:
@@ -753,154 +1123,3 @@ MIT — use it, abuse it, just don't blame me when a bot sues you.
 ---
 
 *SpongeBot — because the best firewall is a waste of their time.*
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
----
-
-## 1. **DNS-Honeypot / Subdomain-Fuzzing-Falle**
-Viele Bots probieren Subdomains wie `admin.`, `dev.`, `api.`, `backup.` usw. Du könntest einen Catch-All-DNS-Eintrag (`*`) auf einen Webserver legen, der für **nicht existierende Subdomains** eine Tarpit-Seite ausliefert.
-
-### Nginx-Beispiel für nicht-existente Subdomains:
-```nginx
-server {
-    listen 80 default_server;
-    server_name _;
-    # Alles, was nicht explizit definiert ist, landet hier
-    return 301 /trap;
-}
-```
-
-Zusätzlich: **Wildcard-Certificate** anbieten (via Let's Encrypt?) – das hält manche Bot-Scanner länger auf.
-
----
-
-## 2. **HTTP-Authentication-Fake (Basic Auth Trap)**
-Bots, die nach `.htpasswd`- oder `.htaccess`-Dateien suchen, bekommen eine echte Basic-Auth-Abfrage, aber die Credentials führen nirgendwo hin.
-
-```nginx
-location = /protected/admin/ {
-    auth_basic "Restricted Access";
-    auth_basic_user_file /dev/null;  # keine gültigen Logins
-    # Trotzdem immer 401, egal was eingegeben wird
-}
-```
-
-Plus: **Logge alle versuchten Benutzernamen/Passwörter** (die kommen Base64-codiert im `Authorization`-Header).
-
----
-
-## 3. **Traffic-Reflection / Amplification vermeiden (Sicherheitshinweis)**
-Deine Zip-Bomb und die Garbage-Responses sind okay, aber man sollte **keine offenen Redirects** auf fremde Dienste wie `httpbin.org/delay/30` setzen. Ein Bot könnte das ausnutzen, um deinen Server als Reflektor für DoS-Angriffe auf Dritte zu missbrauchen.
-
-→ Besser eigene Slow-Endpoints mit `sleep()` in einem lokalen Backend. Oder `limit_rate` in Nginx:
-
-```nginx
-location /trap {
-    limit_rate 1k;      # langsam ausliefern
-    echo "Generating response...";
-    # keine externen Aufrufe!
-}
-```
-
----
-
-## 4. **Fake `robots.txt` mit `Sitemap`-Verweis auf Honeypot**
-Viele Bots lesen die `Sitemap`-Angabe in `robots.txt`. Setze sie auf eine nicht-existente, aber langsame oder endlose URL.
-
-```
-Sitemap: https://example.com/sitemap.xml.gz
-```
-
-Dann in Nginx:
-```nginx
-location = /sitemap.xml.gz {
-    return 302 /sitemap-loop;
-}
-location = /sitemap-loop {
-    # Endlosschleife oder Dummy-XML mit immer neuen URLs
-}
-```
-
----
-
-## 5. **JavaScript-Redirect + Cookie-Check kombinieren (Stealth)**
-Dein JS-Fingerprint ist gut, aber du könntest **echte Nutzer** sofort durchlassen (nach Setzen des Cookies) und Bots, die kein JS ausführen, auf eine tarpit-Seite schicken.
-
-Erweiterung: **Session-basierte Herausforderung** – beim ersten Besuch wird ein Token per JS gesetzt und gleichzeitig per AJAX validiert. Bots ohne JS-Engine scheitern.
-
----
-
-## 6. **Fake `/.well-known/security.txt`**
-Ein neuer Trend: Bots suchen nach `security.txt` für Bug-Bounty-Infos. Du könntest dort einen falschen Kontakt eintragen, der auf eine Honeypot-Mailadresse führt.
-
-```
-Contact: mailto:trap@example.com
-Expires: 2026-01-01T00:00:00.000Z
-```
-
-Dann auf der Mail-Seite ebenfalls loggen.
-
----
-
-## 7. **SMTP-Tarpit (Ergänzung zum Webserver)**
-Du konzentrierst dich auf HTTP. Viele Bots scannen aber auch Mail-Ports (25, 587, 465). Ein `smtpd` mit `tarpit`-Funktion (z. B. `endless` greeting) wäre die logische Erweiterung. Gibt's als Python-Skript oder mit `dnsbl`-Anbindung.
-
----
-
-## 8. **Fail2Ban mit Recidive für Wiederholungstäter**
-Deine Fail2Ban-Integration ist gut. Aber du könntest eine zweite Jail `nginx-recidive` einrichten, die IPs, die mehrfach in verschiedenen Honeypots auftauchen, für **30 Tage** sperrt.
-
----
-
-## 9. **Scraping-Erkennung via Request-Intervall**
-Wenn eine IP innerhalb einer Sekunde >20 Seiten abruft (und kein gültiger User-Agent wie Googlebot), dann ist das ziemlich sicher ein Scraper. Dafür gibt es `mod_evasive` (Apache) oder bei Nginx `limit_req` + zusätzliches Logging + Sperrung.
-
----
-
-## 10. **Fake-Datenbank-Dumps (SQL mit Schadcode)**
-Bots, die nach `.sql`-Dateien suchen, könnten einen Fake-Dump mit **hunderteren INSERTs** bekommen, die eigentlich `SELECT SLEEP(10)` oder sogar `DROP DATABASE` enthalten (natürlich nur als Text – aber wenn ein Bot das blind einspielt, crasht seine eigene Datenbank 😈).
-
-```sql
--- fake_dump.sql
-INSERT INTO users VALUES (1, 'admin', 'SLEEP(5)');
-...
-```
-
----
-
-In einigen Ländern könnte das aktive Ausliefern von Zip-Bomben oder das Nachahmen von Login-Seiten als „Hacking-Tool“ oder „Täuschung“ gewertet werden. Du solltest in deiner README einen **Haftungsausschluss** und einen Hinweis auf „nur auf eigenen Servern / mit Erlaubnis“ einfügen.
-
-
