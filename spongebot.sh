@@ -8,6 +8,7 @@
 # chmod +x spongebot.sh
 # sudo ./spongebot.sh
 # =============================================================================
+#  Idee: /cgi-bin/slow?15 – das ist nur ein Platzhalter! am besten  PHP-Seite mit sleep(15) und trap.html mit Meta-Refresh 
 
 set -e
 
