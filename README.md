@@ -1,4 +1,4 @@
-# SpongeBot.sh
+# 🧽 SpongeBot.sh
 
 Server-side honeypot, tarpit and bot defense for Nginx and Apache.
 
