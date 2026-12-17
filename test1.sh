@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# OLd test from v1.0
 
 set -e
 
