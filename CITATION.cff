@@ -1,0 +1,18 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "SoundCard-Record"
+abstract: "Micro Python recorder for cassettes, line-in and system sound. Single file, local, with menu, FLAC/MP3 and track splitting."
+type: software
+authors:
+  - family-names: "DEIN-NACHNAME"
+    given-names: "DEIN-VORNAME"
+version: 1.0.0
+date-released: 2026-12-16
+license: MIT
+repository-code: "https://github.com/DEIN-ACCOUNT/SoundCard-Record"
+keywords:
+  - audio
+  - recorder
+  - cassette
+  - digitizing
+  - python
